@@ -1345,6 +1345,10 @@ class Qwen3OmniModel(Model):
         # the shard selector picked the prefix; the rules apply below it
         weights = ((k.removeprefix(rules.prefix), v) for k, v in weights)
         rules.load(thinker_model, weights)
+        from mstar.utils.fused_moe.aiter import prepare_aiter_moe
+
+        skips_rows = bool(moe_parallel is not None and (moe_parallel.is_ep or moe_parallel.mask_padding))
+        prepare_aiter_moe(thinker_model, skips_rows=skips_rows)
         thinker_model.eval()
 
 

@@ -484,6 +484,7 @@ class FusedExperts(nn.Module, LoraCapable):
             self.inter_start = group.rank * local_inter
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_local_experts, 2 * local_inter, hidden_size))
         self.down_proj = nn.Parameter(torch.empty(self.num_local_experts, hidden_size, local_inter))
+        self._aiter_moe = False
         self._attach_weight_loaders()
 
     def _attach_weight_loaders(self) -> None:
@@ -599,6 +600,17 @@ class FusedExperts(nn.Module, LoraCapable):
     ) -> torch.Tensor:
         """The fused Triton kernel on a GPU, else the naive loop, over local ids, adding
         ``lora``'s deltas (the bound twin's) after each GEMM."""
+        if self._aiter_moe and hidden_states.is_cuda:
+            if skip_invalid or lora is not None:
+                raise NotImplementedError(
+                    "AITER fused MoE does not support skip_invalid or expert LoRA deltas"
+                )
+            from mstar.utils.fused_moe.aiter import aiter_fused_moe
+
+            return aiter_fused_moe(
+                hidden_states, self.gate_up_proj, self.down_proj,
+                routing_weights.to(torch.float32), selected_experts.to(torch.int32),
+            )
         if _HAS_FUSED and hidden_states.is_cuda:
             return _fused_experts(
                 hidden_states, self.gate_up_proj, self.down_proj,
