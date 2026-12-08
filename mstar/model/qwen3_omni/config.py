@@ -72,6 +72,7 @@ class ThinkerTextConfig:
     norm_topk_prob: bool = True
     mlp_only_layers: list[int] = field(default_factory=list)
     decoder_sparse_step: int = 1
+    moe_backend: str = "auto"
     rope_parameters: dict = field(default_factory=dict)
 
     # Computed -- not stored in HF config

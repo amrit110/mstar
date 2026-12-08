@@ -148,6 +148,7 @@ class Qwen3OmniThinkerLayer(nn.Module):
                 norm_topk_prob=tc.norm_topk_prob,
                 comm_group=comm_group,
                 moe_parallel=moe_parallel,
+                moe_backend=tc.moe_backend,
                 router=TopKRouter(
                     tc.hidden_size, tc.num_experts, tc.num_experts_per_tok,
                     norm_topk_prob=tc.norm_topk_prob, fused_softmax_topk=True,

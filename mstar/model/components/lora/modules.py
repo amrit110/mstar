@@ -596,6 +596,13 @@ def _check(
     module's own rank-local shape (catches a target split across ranks while the module
     is whole, or the reverse)."""
     own = module.lora_targets()[param]
+    if getattr(module, "_aiter_moe", False):
+        raise ValueError(
+            f"LoRA resource {key!r}: {path} runs AITER fused MoE (pre-shuffled weights), "
+            "which does not support expert LoRA deltas; set `ep_config: {moe_backend: triton}` "
+            "(or `model_kwargs: {moe_backend: triton}`) to serve experts on Triton, or leave "
+            f"its experts targets out of `resources: {LORA_RESOURCE_KEY}: targets:`"
+        )
     if own.expert_split is not None:
         first, count = own.expert_split
         raise ValueError(

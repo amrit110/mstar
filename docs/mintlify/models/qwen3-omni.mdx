@@ -124,6 +124,7 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 | `model_kwargs.thinker_capture_batch_sizes` | `[1, 2, 4, 8, 16, 32, 64, 128]` | The Thinker's captured batch sizes for decode and prefill. The largest is how many requests the Thinker batches. A smaller one leaves graph memory and startup time to the other nodes on a shared GPU. |
 | `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048]}}` | The Thinker's captured text and audio prefill ladder. A longer step runs eagerly. See [Config reference](/reference/config). |
 | `resources.vision_attn.flashinfer_backend`, `resources.audio_attn.flashinfer_backend` | unset | The encoders' FlashInfer kernel, such as `cutlass`. Unset, the GPU's kernel table or FlashInfer's own `auto` picks. |
+| `model_kwargs.moe_backend` (or `ep_config.moe_backend`) | `auto` | Routed-expert MoE kernel backend for the Thinker (`auto`, `triton`, or `aiter`). `auto` consults the GPU's `moe_backend` kernel table (selecting AITER on AMD Instinct MI300X at TP1 in bf16, without EP or `mask_padding`); `triton` forces deterministic Triton experts without uninstalling AITER. |
 
 </Accordion>
 
@@ -135,3 +136,4 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 - An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly.
 - A clip under 1 s is zero-padded to a full chunk before the encoder's convolutions, so its embeddings differ from Hugging Face's for a clip encoded alone.
 - The Thinker's fused q/k norm and RoPE run in fp32 and round once, so outputs are close to Hugging Face's but not bit-exact.
+- On AMD Instinct MI300X at TP1 (bf16, without `ep_config.parallel: ep` or `mask_padding`), Thinker routed experts default to AITER fused MoE (`moe_backend: auto`). AITER fused MoE outputs are not bitwise repeatable across calls and do not support expert LoRA (`experts_gate_up_proj`, `experts_down_proj`); set `ep_config: {moe_backend: triton}` (or `model_kwargs.moe_backend: triton`) for deterministic Triton experts or to serve expert LoRA.

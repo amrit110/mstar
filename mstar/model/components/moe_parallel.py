@@ -12,7 +12,7 @@ import torch
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
-from mstar.model.components.moe import ParallelSparseMoeBlock
+from mstar.model.components.moe import MOE_BACKENDS, MoeBackend, ParallelSparseMoeBlock
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,8 @@ class MoeParallelConfig:
     log_expert_load_every: int = 0
     # Skip CUDA-graph padding rows in the routed experts; TP and EP alike.
     mask_padding: bool = False
+    # Routed-expert kernel backend: "auto" (kernel table), "triton", or "aiter".
+    moe_backend: MoeBackend = "auto"
 
     def __post_init__(self):
         if self.parallel not in ("tp", "ep"):
@@ -43,6 +45,15 @@ class MoeParallelConfig:
             raise ValueError("ep_config.log_expert_load_every must be >= 0")
         if self.parallel != "ep" and self.log_expert_load_every:
             raise ValueError("ep_config.log_expert_load_every needs parallel: ep")
+        if self.moe_backend not in MOE_BACKENDS:
+            raise ValueError(
+                f"ep_config.moe_backend must be one of {MOE_BACKENDS}, got {self.moe_backend!r}"
+            )
+        if self.moe_backend == "aiter" and (self.parallel == "ep" or self.mask_padding):
+            raise ValueError(
+                "ep_config.moe_backend='aiter' does not support parallel='ep' or mask_padding=True; "
+                "use moe_backend='triton' or 'auto'"
+            )
 
     @classmethod
     def from_yaml(cls, section: dict | None) -> "MoeParallelConfig":
@@ -67,14 +78,19 @@ def instantiate_moe_block(
     router: nn.Module | None = None,
     comm_group: CommGroup | None = None,
     moe_parallel: MoeParallelConfig | None = None,
+    moe_backend: MoeBackend | None = None,
 ) -> ParallelSparseMoeBlock:
     """The routed-expert block ``moe_parallel`` asks for; TP when None.
 
     ``comm_group`` is the node's TP group; EP picks its group from it.
+    A non-default ``moe_parallel.moe_backend`` overrides ``moe_backend``.
     """
     moe_parallel = moe_parallel or MoeParallelConfig()
     ep = moe_parallel.parallel == "ep"
     group = moe_parallel.resolve_ep_group(comm_group) if ep else comm_group
+    backend: MoeBackend = (
+        moe_parallel.moe_backend if moe_parallel.moe_backend != "auto" else (moe_backend or "auto")
+    )
     return ParallelSparseMoeBlock(
         hidden_size=hidden_size,
         num_experts=num_experts,
@@ -84,6 +100,8 @@ def instantiate_moe_block(
         router=router,
         comm_group=group,
         expert_parallel=ep,
+        skips_rows=ep or moe_parallel.mask_padding,
+        moe_backend=backend,
         # Counts are identical on every rank, so only rank 0 keeps them.
         track_expert_load=(
             ep and moe_parallel.log_expert_load_every > 0

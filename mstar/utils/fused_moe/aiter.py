@@ -1,52 +1,94 @@
-"""AITER fused MoE dispatch for AMD Instinct GPUs.
+"""AITER fused MoE dispatch and ``moe_backend`` kernel-table selection.
 
-``aiter.fused_moe`` runs CK two-stage or asm kernels on expert weights
-pre-shuffled into 16x16 tiles. ``prepare_aiter_moe`` shuffles qualifying
-``ParallelSparseMoeBlock`` weights once after loading and marks their
-``FusedExperts`` to route through ``mstar::aiter_fused_moe``.
+``aiter.fused_moe`` runs CK two-stage or asm kernels on expert weights pre-shuffled into
+16x16 tiles. :class:`~mstar.model.components.moe.FusedExperts.process_weights_after_loading`
+resolves ``moe_backend`` (``"auto"``, ``"triton"``, or ``"aiter"``) against the
+``moe_backend`` kernel table, shuffles qualifying bf16 weights once after loading, and
+routes forward dispatch through ``mstar::aiter_fused_moe``.
 
-Layers that skip rows (expert parallelism, ``mask_padding``) or attach expert
-LoRA deltas stay on Triton, which supports both. Nothing here runs on CUDA.
+Layers that skip rows (expert parallelism, ``mask_padding``) or bind expert LoRA deltas
+run on Triton, which supports both. Nothing here runs on NVIDIA CUDA.
 """
 
 from __future__ import annotations
 
 import functools
-import importlib.util
-import logging
-from typing import NamedTuple
+from typing import Literal
 
 import torch
 from torch import nn
 
-from mstar.kernels.table import device_key
+from mstar.kernels.registry import Impl, KernelOp, Target, Tolerance, on_reset, register
 
-logger = logging.getLogger(__name__)
+MOE_BACKENDS = ("auto", "triton", "aiter")
+MoeBackend = Literal["auto", "triton", "aiter"]
 
 # CK's two-stage MoE GEMMs tile the intermediate dimension by 128.
 _INTER_ALIGN = 128
+_SHUFFLE_LAYOUT = (16, 16)
+_SHUFFLE_ATTRS = ("is_shuffled", "aiter_shuffle_layout", "aiter_shuffle_is_guinterleave")
 
 
-class AiterMoEProblem(NamedTuple):
-    """Per-rank expert GEMM geometry for AITER auto-selection."""
-
-    num_experts: int
-    intermediate_size: int
-    hidden_size: int
-    top_k: int
+def validate_moe_backend(value: str) -> MoeBackend:
+    """Validate a ``moe_backend`` setting ('auto' | 'triton' | 'aiter')."""
+    if value not in MOE_BACKENDS:
+        raise ValueError(f"moe_backend must be one of {MOE_BACKENDS}, got {value!r}")
+    return value  # type: ignore[return-value]
 
 
-# Expert geometries where AITER's fused MoE beats Triton with its tuned table,
-# keyed by ``DeviceKey.stems()[0]`` (GPU model).
-# Qwen3-Omni Thinker (E=128, I=768, H=2048, top_k=8):
-# - MI325X: +4-16% from 2 to 4096 tokens (-3% at 1).
-# - MI300X: +2-6% at T=4..256, +32% at T=512 (tie at T=1..2).
-_QWEN3_OMNI_THINKER = AiterMoEProblem(num_experts=128, intermediate_size=768, hidden_size=2048, top_k=8)
+@functools.cache
+def _have_aiter() -> bool:
+    """True when AMD AITER's fused_moe and shuffle_weight actually import."""
+    try:
+        from aiter.fused_moe import fused_moe  # noqa: F401
+        from aiter.ops.shuffle import shuffle_weight  # noqa: F401
+    except Exception:
+        return False
+    return True
 
-AITER_PROBLEMS: dict[str, frozenset[AiterMoEProblem]] = {
-    "AMD_Instinct_MI300X": frozenset({_QWEN3_OMNI_THINKER}),
-    "AMD_Instinct_MI325X": frozenset({_QWEN3_OMNI_THINKER}),
-}
+
+on_reset(_have_aiter.cache_clear)
+
+
+def _aiter_unavailable(target: Target) -> str | None:
+    from mstar.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return "AITER fused MoE requires ROCm"
+    if target.dtype != torch.bfloat16:
+        return f"AITER fused MoE requires bfloat16 weights, got {target.dtype}"
+    if target.shape["N"] % (2 * _INTER_ALIGN) != 0:
+        return (
+            f"AITER fused MoE requires per-rank intermediate divisible by {_INTER_ALIGN}, "
+            f"got {target.shape['N'] // 2}"
+        )
+    if not _have_aiter():
+        return "aiter is not importable"
+    return None
+
+
+MOE_BACKEND = register(KernelOp(
+    name="moe_backend",
+    shape=("E", "N", "K", "top_k"),
+    bucket=None,
+    impls=(
+        Impl(
+            "triton",
+            doc="Triton fused MoE (mstar.utils.fused_moe); deterministic, supports EP, "
+                "mask_padding and expert LoRA",
+        ),
+        Impl(
+            "aiter",
+            check=_aiter_unavailable,
+            tolerance=Tolerance(2e-2),
+            doc="AMD AITER fused_moe on 16x16 pre-shuffled bf16 weights; ROCm only, "
+                "not bitwise repeatable",
+        ),
+    ),
+    doc="routed-expert MoE implementation by per-rank shape (E experts, N = 2 * inter, "
+        "K = hidden, top_k); one '*' row per shape because weight shuffling is fixed at load",
+    sweep_dtypes=(),
+))
 
 
 @torch.library.custom_op("mstar::aiter_fused_moe", mutates_args=())
@@ -59,10 +101,14 @@ def aiter_fused_moe(
 ) -> torch.Tensor:
     from aiter.fused_moe import fused_moe
 
-    # AITER inspects is_shuffled to choose kernels; the attribute may not
-    # survive a compiled graph, so restore it on weights shuffled by prepare_aiter_moe.
-    w1.is_shuffled = True
-    w2.is_shuffled = True
+    # AITER inspects these tensor attributes to select pre-shuffled kernels; wrappers
+    # inside a compiled graph may drop Python attributes, so restore them here.
+    for weight in (w1, w2):
+        weight.is_shuffled = True
+        if not hasattr(weight, "aiter_shuffle_layout"):
+            weight.aiter_shuffle_layout = _SHUFFLE_LAYOUT
+        if not hasattr(weight, "aiter_shuffle_is_guinterleave"):
+            weight.aiter_shuffle_is_guinterleave = False
     return fused_moe(hidden_states, w1, w2, topk_weights, topk_ids)
 
 
@@ -77,76 +123,73 @@ def _aiter_fused_moe_fake(
     return torch.empty_like(hidden_states)
 
 
-@functools.cache
-def _have_aiter() -> bool:
-    return importlib.util.find_spec("aiter") is not None
+def shuffle_aiter_weights(w1: nn.Parameter, w2: nn.Parameter) -> None:
+    """Shuffle ``(gate_up_proj, down_proj)`` in place into AITER's 16x16 layout,
+    preserving AITER's shuffle metadata attributes on each Parameter."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    for param in (w1, w2):
+        shuffled = shuffle_weight(param.data, layout=_SHUFFLE_LAYOUT)
+        param.data = shuffled
+        for attr in _SHUFFLE_ATTRS:
+            if hasattr(shuffled, attr):
+                setattr(param, attr, getattr(shuffled, attr))
 
 
-@functools.cache
-def _log_auto_aiter(problem: AiterMoEProblem) -> None:
-    logger.info(
-        "fused MoE: auto runs AITER for E=%d, N=%d, K=%d, top_k=%d",
-        problem.num_experts, 2 * problem.intermediate_size, problem.hidden_size, problem.top_k,
-    )
-
-
-def should_use_aiter(
-    problem: AiterMoEProblem,
+def resolve_moe_backend(
     *,
+    backend: str,
+    num_experts: int,
+    num_local_experts: int,
+    local_inter: int,
+    hidden_size: int,
+    top_k: int | None,
+    dtype: torch.dtype,
+    device: torch.device,
     skips_rows: bool = False,
-    device: torch.device | int | None = None,
-) -> bool:
-    """Whether ``problem`` should run on AITER's fused MoE on this device."""
-    from mstar.platforms import current_platform
+    has_expert_lora: bool = False,
+) -> str:
+    """Resolve ``backend`` ('auto' | 'triton' | 'aiter') to 'triton' or 'aiter'.
 
-    if skips_rows or not current_platform.is_rocm():
-        return False
-    if problem.intermediate_size % _INTER_ALIGN:
-        return False
-    key = device_key(device)
-    if key is None or problem not in AITER_PROBLEMS.get(key.stems()[0], ()):
-        return False
-    if not _have_aiter():
-        return False
-    _log_auto_aiter(problem)
-    return True
+    Explicit ``'aiter'`` raises :class:`ValueError` when a prerequisite is not met.
+    ``'auto'`` consults the ``moe_backend`` kernel table on ROCm and falls back to
+    ``'triton'`` otherwise.
+    """
+    backend = validate_moe_backend(backend)
+    if backend == "triton":
+        return "triton"
 
+    reason: str | None = None
+    shape: dict[str, int] | None = None
+    if num_local_experts != num_experts:
+        reason = "AITER fused MoE does not support expert parallelism"
+    elif skips_rows:
+        reason = "AITER fused MoE does not support skip_invalid / mask_padding"
+    elif has_expert_lora:
+        reason = "AITER fused MoE does not support expert LoRA deltas"
+    elif device.type != "cuda":
+        reason = f"AITER fused MoE requires a GPU tensor, got {device.type}"
+    elif top_k is None:
+        reason = "AITER fused MoE requires num_experts_per_tok"
+    else:
+        shape = {
+            "E": int(num_experts),
+            "N": int(2 * local_inter),
+            "K": int(hidden_size),
+            "top_k": int(top_k),
+        }
+        reason = MOE_BACKEND.impl("aiter").unavailable(Target(device=device, dtype=dtype, shape=shape))
 
-def prepare_aiter_moe(module: nn.Module, *, skips_rows: bool = False, force: bool = False) -> int:
-    """Shuffle qualifying ``ParallelSparseMoeBlock`` expert weights in place
-    for AITER fused MoE. Returns the number of blocks prepared."""
-    from mstar.model.components.moe import ParallelSparseMoeBlock
+    if reason is not None:
+        if backend == "aiter":
+            raise ValueError(reason)
+        return "triton"
 
-    prepared = 0
-    shuffle_weight = None
-    for sub in module.modules():
-        if not isinstance(sub, ParallelSparseMoeBlock):
-            continue
-        experts = sub.experts
-        if experts._aiter_moe or experts.num_local_experts != experts.num_experts:
-            continue
-        w1, w2 = experts.gate_up_proj, experts.down_proj
-        if not w1.is_cuda or w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
-            continue
-        local_inter = w2.shape[2]
-        gate = getattr(sub, "gate", None)
-        top_k = getattr(gate, "top_k", getattr(sub, "top_k", None))
-        if top_k is None or local_inter % _INTER_ALIGN:
-            continue
-        problem = AiterMoEProblem(
-            num_experts=experts.num_experts,
-            intermediate_size=local_inter,
-            hidden_size=experts.hidden_size,
-            top_k=int(top_k),
-        )
-        if not force and not should_use_aiter(problem, skips_rows=skips_rows, device=w1.device):
-            continue
-        if shuffle_weight is None:
-            from aiter.ops.shuffle import shuffle_weight as _shuffle_weight
+    if backend == "aiter":
+        return "aiter"
 
-            shuffle_weight = _shuffle_weight
-        w1.data = shuffle_weight(w1.data, layout=(16, 16))
-        w2.data = shuffle_weight(w2.data, layout=(16, 16))
-        experts._aiter_moe = True
-        prepared += 1
-    return prepared
+    assert shape is not None
+    entry = MOE_BACKEND.lookup(dtype, shape, device)
+    if entry is None:
+        return "triton"
+    return entry.rows[0][1].impl

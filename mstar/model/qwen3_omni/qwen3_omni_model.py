@@ -285,6 +285,10 @@ class Qwen3OmniModel(Model):
         if "thinker_capture_batch_sizes" in kwargs:
             self.config.thinker_capture_batch_sizes = sorted(capture_ladder(
                 "thinker_capture_batch_sizes", kwargs["thinker_capture_batch_sizes"]))
+        if "moe_backend" in kwargs:
+            from mstar.model.components.moe import validate_moe_backend
+
+            self.config.thinker_text.moe_backend = validate_moe_backend(kwargs["moe_backend"])
 
         # Tokenizer (Thinker uses a Qwen-family tokenizer). Qwen3-Omni is native
         # in transformers, so no loader here runs code from the checkpoint repo.
@@ -1345,10 +1349,9 @@ class Qwen3OmniModel(Model):
         # the shard selector picked the prefix; the rules apply below it
         weights = ((k.removeprefix(rules.prefix), v) for k, v in weights)
         rules.load(thinker_model, weights)
-        from mstar.utils.fused_moe.aiter import prepare_aiter_moe
+        from mstar.model.utils import process_weights_after_loading
 
-        skips_rows = bool(moe_parallel is not None and (moe_parallel.is_ep or moe_parallel.mask_padding))
-        prepare_aiter_moe(thinker_model, skips_rows=skips_rows)
+        process_weights_after_loading(thinker_model, torch.device(device))
         thinker_model.eval()
 
 

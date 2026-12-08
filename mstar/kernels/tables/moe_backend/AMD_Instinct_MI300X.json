@@ -1,0 +1,14 @@
+{
+  "format": 2,
+  "op": "moe_backend",
+  "entries": [
+    {
+      "dtype": "bfloat16",
+      "shape": {"E": 128, "K": 2048, "N": 1536, "top_k": 8},
+      "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-08", "harness": "end-to-end kernel microbenchmark (AITER fused_moe vs Triton fused_experts on MI300X)", "note": "Qwen3-Omni-30B-A3B Thinker experts, TP1, bf16; 16x16 pre-shuffled weights via aiter.fused_moe; outputs are not bitwise repeatable across calls"},
+      "rows": {
+        "*": {"impl": "aiter"}
+      }
+    }
+  ]
+}

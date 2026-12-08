@@ -40,6 +40,7 @@ def check_resources(
             problems.append(str(e))
     problems += _apply_overrides(specs, config)
     problems += _expert_lora_split_by_ep(specs, config)
+    problems += _expert_lora_with_aiter_moe(specs, config)
     problems += _uncacheable_positions(specs, model)
     problems += _unskippable_resources(specs, model)
     problems += _unknown_prefix_walks(model)
@@ -104,6 +105,38 @@ def _expert_lora_split_by_ep(specs: Sequence[NodeResourceSpec], config: Mapping[
                 f"resources.{spec.resource_key}: targets {split_targets} are LoRA on MoE experts, which "
                 f"{sorted(split & spec.nodes)} split by expert parallelism (`ep_config: parallel: ep`); serve them "
                 "with `parallel: tp`, or leave the experts targets out of `targets:`"
+            )
+
+
+def _expert_lora_with_aiter_moe(specs: Sequence[NodeResourceSpec], config: Mapping[str, Any]) -> Iterator[str]:
+    """LoRA on MoE experts a deployment explicitly pins to AITER, which does not support
+    expert LoRA deltas."""
+    groups = config.get("node_groups") or []
+    try:
+        ep_cfgs = node_moe_parallel_configs(groups)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return  # a malformed node group is reported with the placement
+    aiter_nodes = {node for node, c in ep_cfgs.items() if c.moe_backend == "aiter"}
+    triton_nodes = {node for node, c in ep_cfgs.items() if c.moe_backend == "triton"}
+    model_kwargs = config.get("model_kwargs") or {}
+    model_aiter = isinstance(model_kwargs, Mapping) and model_kwargs.get("moe_backend") == "aiter"
+    if not aiter_nodes and not model_aiter:
+        return
+    for spec in specs:
+        if not isinstance(spec, LoraSpec):
+            continue
+        forced_targets = sorted(
+            name for name, t in spec.targets.items()
+            if t.experts > 1 and (
+                (model_aiter and bool(({t.node} if t.node else spec.nodes) - triton_nodes))
+                or bool(aiter_nodes & ({t.node} if t.node else spec.nodes))
+            )
+        )
+        if forced_targets:
+            yield (
+                f"resources.{spec.resource_key}: targets {forced_targets} are LoRA on MoE experts, which "
+                "AITER fused MoE (`moe_backend: aiter`) does not support; set `moe_backend: triton` or "
+                "leave the experts targets out of `targets:`"
             )
 
 

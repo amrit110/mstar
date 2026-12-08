@@ -10,9 +10,12 @@ layout (``experts.gate_up_proj`` and ``experts.down_proj`` packed as
   plus an optional shared expert with sigmoid gating (the Qwen3-Omni
   Talker's) and, under expert parallelism, optional expert-load counts.
 
-When triton is installed and inputs are on CUDA, dispatch goes through
-the Triton fused-MoE kernel in :mod:`mstar.utils.fused_moe`; otherwise it
-falls back to the naive per-expert loop in :func:`dispatch_experts_fused`.
+On a GPU, dispatch runs AITER fused MoE (:mod:`mstar.utils.fused_moe.aiter`) on
+AMD ROCm when :meth:`FusedExperts.process_weights_after_loading` selects it from
+the ``moe_backend`` kernel table (or ``moe_backend="aiter"``), otherwise the
+Triton fused-MoE kernel in :mod:`mstar.utils.fused_moe` when triton is installed;
+off GPU (or without triton) it falls back to the naive per-expert loop in
+:func:`dispatch_experts_fused`.
 
 Router contract
 ---------------
@@ -52,7 +55,7 @@ flag on the block.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.nn.functional as F
@@ -63,6 +66,16 @@ from mstar.distributed.utils import divide
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraBound, LoraCapable
 from mstar.utils.fp8_block import FP8_DTYPE
+
+MOE_BACKENDS = ("auto", "triton", "aiter")
+MoeBackend = Literal["auto", "triton", "aiter"]
+
+
+def validate_moe_backend(value: str) -> MoeBackend:
+    """Validate a ``moe_backend`` setting ('auto' | 'triton' | 'aiter')."""
+    if value not in MOE_BACKENDS:
+        raise ValueError(f"moe_backend must be one of {MOE_BACKENDS}, got {value!r}")
+    return value  # type: ignore[return-value]
 
 if TYPE_CHECKING:
     from mstar.engine.resources.lora.pool import ExpertRows, LoraLayerDelta
@@ -148,6 +161,7 @@ class TopKRouter(nn.Module):
 
     def route(
         self, hidden_states: torch.Tensor, align_w1: torch.Tensor | None = None,
+        *, int32_ids: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, "MoeAlignment | None"]:
         """The weights and experts, plus the block alignment when one kernel can do both.
 
@@ -155,8 +169,8 @@ class TopKRouter(nn.Module):
         renormalized slots whose block can consume an alignment (it passes its
         ``gate_up_proj`` as ``align_w1``, and its flat batch) takes ``route_align``,
         unless ``fused_experts`` runs it as per-pair GEMVs, which read no alignment.
-        Any other batch takes ``router_topk``, and with the flag off it's softmax,
-        ``torch.topk`` and the renormalize.
+        Any other batch takes ``router_topk`` (emitting int32 indices when ``int32_ids``
+        is set), and with the flag off it's softmax, ``torch.topk`` and the renormalize.
         """
         fused = self.fused_softmax_topk and hidden_states.is_cuda
         tokens = hidden_states.shape[0]
@@ -179,7 +193,8 @@ class TopKRouter(nn.Module):
             from mstar.utils.fused_moe.decode import router_topk
 
             routing_weights, router_indices = router_topk(
-                router_logits, None, self.top_k, 1.0, self.norm_topk_prob, softmax=True,
+                router_logits, None, self.top_k, 1.0, self.norm_topk_prob,
+                softmax=True, int32_ids=int32_ids,
             )
             return routing_weights, router_indices, None
         router_logits = F.softmax(router_logits, dtype=torch.float, dim=-1)
@@ -350,11 +365,12 @@ def dispatch_experts_fused(
 
 def _route(
     gate: nn.Module, flat: torch.Tensor, align_w1: torch.Tensor | None, router_states: torch.Tensor | None,
+    *, int32_ids: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, "MoeAlignment | None"]:
     """``gate``'s output plus the alignment ``fused_experts`` would otherwise
     compute, which a :class:`TopKRouter` may give a block that passes ``align_w1``."""
     if type(gate) is TopKRouter:
-        weights, experts, alignment = gate.route(flat, align_w1)
+        weights, experts, alignment = gate.route(flat, align_w1, int32_ids=int32_ids)
         return weights, experts, None, alignment
     return (*gate(flat, router_states), None)
 
@@ -468,10 +484,20 @@ class FusedExperts(nn.Module, LoraCapable):
         intermediate_size: int,
         comm_group: CommGroup | None = None,
         expert_parallel: bool = False,
+        num_experts_per_tok: int | None = None,
+        skips_rows: bool = False,
+        moe_backend: MoeBackend = "auto",
     ) -> None:
         super().__init__()
+        self.moe_backend = validate_moe_backend(moe_backend)
+        self._skips_rows = bool(expert_parallel or skips_rows)
+        if self.moe_backend == "aiter" and self._skips_rows:
+            raise ValueError(
+                "moe_backend='aiter' does not support expert_parallel or mask_padding (skips_rows)"
+            )
         group = comm_group or CommGroup.trivial()
         self.num_experts = num_experts
+        self.num_experts_per_tok = num_experts_per_tok
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         if expert_parallel:
@@ -519,6 +545,8 @@ class FusedExperts(nn.Module, LoraCapable):
     def _load_gate_up(self, param, loaded_weight, loaded_shard_id=None):
         """One expert's ``gate_proj`` or ``up_proj`` (``"gate:N"`` / ``"up:N"``, ``N``
         the global expert), ``(inter, hidden)``: this rank's rows of it."""
+        if self._aiter_moe:
+            raise RuntimeError("cannot load unshuffled weights into AITER-shuffled FusedExperts")
         proj, local = self._parse_shard_id(loaded_shard_id, ("gate", "up"))
         if local is None:
             return
@@ -530,12 +558,59 @@ class FusedExperts(nn.Module, LoraCapable):
     def _load_down(self, param, loaded_weight, loaded_shard_id=None):
         """One expert's ``down_proj`` (``"down:N"``), ``(hidden, inter)``: this rank's
         columns of it."""
+        if self._aiter_moe:
+            raise RuntimeError("cannot load unshuffled weights into AITER-shuffled FusedExperts")
         _, local = self._parse_shard_id(loaded_shard_id, ("down",))
         if local is None:
             return
         self._check_shape(loaded_shard_id, loaded_weight, (param.shape[1], self.intermediate_size))
         inter = param.shape[2]
         param.data[local] = loaded_weight[:, self.inter_start:self.inter_start + inter]
+
+    def process_weights_after_loading(self, device: torch.device | str | None = None) -> None:
+        """Finalize expert weight layouts after checkpoint loading.
+
+        Resolves ``self.moe_backend`` against the ``moe_backend`` kernel table; when
+        AITER is selected, shuffles ``gate_up_proj`` and ``down_proj`` in place into
+        AITER's 16x16 layout so :meth:`_dispatch` runs ``mstar::aiter_fused_moe``.
+        """
+        del device  # use the loaded parameters' actual device
+        if self._aiter_moe or self.moe_backend == "triton":
+            return
+        w1, w2 = self.gate_up_proj, self.down_proj
+        if not w1.is_cuda:
+            if self.moe_backend == "aiter":
+                raise ValueError(f"AITER fused MoE requires a GPU tensor, got {w1.device.type}")
+            return
+        from mstar.platforms import current_platform
+
+        if not current_platform.is_rocm():
+            if self.moe_backend == "aiter":
+                raise ValueError("AITER fused MoE requires ROCm")
+            return
+        if w1.dtype != w2.dtype:
+            if self.moe_backend == "aiter":
+                raise ValueError(
+                    f"AITER fused MoE requires matching bfloat16 weights, got {w1.dtype} and {w2.dtype}"
+                )
+            return
+        from mstar.utils.fused_moe.aiter import resolve_moe_backend, shuffle_aiter_weights
+
+        chosen = resolve_moe_backend(
+            backend=self.moe_backend,
+            num_experts=self.num_experts,
+            num_local_experts=self.num_local_experts,
+            local_inter=w2.shape[2],
+            hidden_size=self.hidden_size,
+            top_k=self.num_experts_per_tok,
+            dtype=w1.dtype,
+            device=w1.device,
+            skips_rows=self._skips_rows,
+            has_expert_lora=bool(getattr(self, "lora_params", None)),
+        )
+        if chosen == "aiter":
+            shuffle_aiter_weights(w1, w2)
+            self._aiter_moe = True
 
     def lora_targets(self) -> dict[str | None, LoraTarget]:
         """``gate_up_proj`` column-parallel over its gate and up slices, ``down_proj``
@@ -598,18 +673,28 @@ class FusedExperts(nn.Module, LoraCapable):
         alignment: "MoeAlignment | None" = None,
         lora: ExpertsLora | None = None,
     ) -> torch.Tensor:
-        """The fused Triton kernel on a GPU, else the naive loop, over local ids, adding
-        ``lora``'s deltas (the bound twin's) after each GEMM."""
-        if self._aiter_moe and hidden_states.is_cuda:
+        """AITER fused MoE for pre-shuffled ROCm weights, else the fused Triton kernel
+        on a GPU, else the naive loop, over local ids, adding ``lora``'s deltas (the
+        bound twin's) after each GEMM."""
+        if self._aiter_moe:
+            if not hidden_states.is_cuda:
+                raise RuntimeError(
+                    "FusedExperts weights are shuffled for AITER fused MoE and cannot run on "
+                    f"{hidden_states.device.type}"
+                )
             if skip_invalid or lora is not None:
                 raise NotImplementedError(
                     "AITER fused MoE does not support skip_invalid or expert LoRA deltas"
                 )
             from mstar.utils.fused_moe.aiter import aiter_fused_moe
 
+            if routing_weights.dtype != torch.float32:
+                routing_weights = routing_weights.to(torch.float32)
+            if selected_experts.dtype != torch.int32:
+                selected_experts = selected_experts.to(torch.int32)
             return aiter_fused_moe(
                 hidden_states, self.gate_up_proj, self.down_proj,
-                routing_weights.to(torch.float32), selected_experts.to(torch.int32),
+                routing_weights, selected_experts,
             )
         if _HAS_FUSED and hidden_states.is_cuda:
             return _fused_experts(
@@ -774,6 +859,8 @@ class ParallelSparseMoeBlock(nn.Module):
         shared_expert: nn.Module | None = None,
         expert_parallel: bool = False,
         track_expert_load: bool = False,
+        skips_rows: bool = False,
+        moe_backend: MoeBackend = "auto",
     ) -> None:
         super().__init__()
         if track_expert_load and not expert_parallel:
@@ -794,6 +881,8 @@ class ParallelSparseMoeBlock(nn.Module):
         self.experts = FusedExperts(
             num_experts=num_experts, hidden_size=hidden_size, intermediate_size=moe_intermediate_size,
             comm_group=self.comm_group, expert_parallel=expert_parallel,
+            num_experts_per_tok=num_experts_per_tok, skips_rows=skips_rows,
+            moe_backend=moe_backend,
         )
         self.shared_expert = shared_expert
         if shared_expert is not None:
@@ -835,11 +924,18 @@ class ParallelSparseMoeBlock(nn.Module):
         flat = hidden_states.view(-1, hidden_dim).contiguous()
         shared = None if self.shared_expert is None else self.shared_expert(flat)
 
-        # the experts move slots to the sentinel under a mask or EP, and TP > 1 doesn't align
-        can_align = token_valid is None and self.comm_group.world_size == 1
-        routing_weights, selected_experts, router_states_next, alignment = _route(
-            self.gate, flat, self.experts.gate_up_proj if can_align else None, router_states,
-        )
+        use_aiter = self.experts._aiter_moe
+        # the experts move slots to the sentinel under a mask or EP, TP > 1 doesn't align,
+        # and AITER does its own token sorting internally
+        can_align = token_valid is None and self.comm_group.world_size == 1 and not use_aiter
+        if use_aiter:
+            routing_weights, selected_experts, router_states_next, alignment = _route(
+                self.gate, flat, None, router_states, int32_ids=True,
+            )
+        else:
+            routing_weights, selected_experts, router_states_next, alignment = _route(
+                self.gate, flat, self.experts.gate_up_proj if can_align else None, router_states,
+            )
         if self.track_expert_load:
             ids = selected_experts.flatten()
             if token_valid is None:

@@ -367,7 +367,7 @@ def _router_topk_kernel(part, bias, w_out, id_out, T, scale,
     if NORM:
         ws = ws / (tl.sum(ws, 0) + 1e-20)
     tl.store(w_out + t * K + kk, ws * scale, mask=kk < K)
-    tl.store(id_out + t * K + kk, ids.to(tl.int64), mask=kk < K)
+    tl.store(id_out + t * K + kk, ids.to(id_out.dtype.element_ty), mask=kk < K)
 
 
 @triton.jit
@@ -853,14 +853,18 @@ def _(x, w, bias, top_k, scale, normalize):
 
 @torch.library.custom_op("mstar::moe_router_topk", mutates_args=())
 def router_topk(logits: torch.Tensor, bias: torch.Tensor | None, top_k: int, scale: float,
-                normalize: bool, softmax: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+                normalize: bool, softmax: bool = False,
+                int32_ids: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """``route``'s top-k program on precomputed ``logits (T, E)`` of any float dtype, read in
     fp32. ``softmax``: rank and weight by the fp32 softmax, with no ``bias``; otherwise by
-    the sigmoid router. An op opaque to dynamo, so a compiled gate keeps it whole."""
+    the sigmoid router. ``int32_ids`` writes int32 expert indices directly (for kernels such
+    as AITER's that take int32), avoiding a cast kernel. An op opaque to dynamo, so a compiled
+    gate keeps it whole."""
     T, E = logits.shape
     assert logits.is_contiguous() and (bias is None) == softmax
     topk_w = torch.empty(T, top_k, dtype=torch.float32, device=logits.device)
-    topk_ids = torch.empty(T, top_k, dtype=torch.int64, device=logits.device)
+    topk_ids = torch.empty(T, top_k, dtype=torch.int32 if int32_ids else torch.int64,
+                           device=logits.device)
     if T:
         _router_topk_kernel[(T,)](
             logits, logits if bias is None else bias, topk_w, topk_ids, T, float(scale), E=E,
@@ -870,10 +874,10 @@ def router_topk(logits: torch.Tensor, bias: torch.Tensor | None, top_k: int, sca
 
 
 @router_topk.register_fake
-def _(logits, bias, top_k, scale, normalize, softmax=False):
+def _(logits, bias, top_k, scale, normalize, softmax=False, int32_ids=False):
     T = logits.shape[0]
     return (logits.new_empty(T, top_k, dtype=torch.float32),
-            logits.new_empty(T, top_k, dtype=torch.int64))
+            logits.new_empty(T, top_k, dtype=torch.int32 if int32_ids else torch.int64))
 
 
 def experts(x, w13, s13, w2, s2, shared_w13, shared_w2, topk_w, topk_ids, *,
