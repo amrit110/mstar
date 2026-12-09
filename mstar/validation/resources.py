@@ -40,7 +40,7 @@ def check_resources(
             problems.append(str(e))
     problems += _apply_overrides(specs, config)
     problems += _expert_lora_split_by_ep(specs, config)
-    problems += _expert_lora_with_aiter_moe(specs, config)
+    problems += _expert_lora_with_aiter_moe(specs, config, model)
     problems += _uncacheable_positions(specs, model)
     problems += _unskippable_resources(specs, model)
     problems += _unknown_prefix_walks(model)
@@ -108,7 +108,11 @@ def _expert_lora_split_by_ep(specs: Sequence[NodeResourceSpec], config: Mapping[
             )
 
 
-def _expert_lora_with_aiter_moe(specs: Sequence[NodeResourceSpec], config: Mapping[str, Any]) -> Iterator[str]:
+def _expert_lora_with_aiter_moe(
+    specs: Sequence[NodeResourceSpec],
+    config: Mapping[str, Any],
+    model: Model | None = None,
+) -> Iterator[str]:
     """LoRA on MoE experts a deployment explicitly pins to AITER, which does not support
     expert LoRA deltas."""
     groups = config.get("node_groups") or []
@@ -120,17 +124,18 @@ def _expert_lora_with_aiter_moe(specs: Sequence[NodeResourceSpec], config: Mappi
     triton_nodes = {node for node, c in ep_cfgs.items() if c.moe_backend == "triton"}
     model_kwargs = config.get("model_kwargs") or {}
     model_aiter = isinstance(model_kwargs, Mapping) and model_kwargs.get("moe_backend") == "aiter"
-    if not aiter_nodes and not model_aiter:
+    if model_aiter and model is not None:
+        # model_kwargs.moe_backend applies only to nodes whose MoE blocks consume it
+        # (currently ep_enabled_nodes, e.g. Qwen3-Omni's Thinker), unless overridden to triton.
+        aiter_nodes |= set(model.get_default_sharding_config().ep_enabled_nodes) - triton_nodes
+    if not aiter_nodes:
         return
     for spec in specs:
         if not isinstance(spec, LoraSpec):
             continue
         forced_targets = sorted(
             name for name, t in spec.targets.items()
-            if t.experts > 1 and (
-                (model_aiter and bool(({t.node} if t.node else spec.nodes) - triton_nodes))
-                or bool(aiter_nodes & ({t.node} if t.node else spec.nodes))
-            )
+            if t.experts > 1 and bool(aiter_nodes & ({t.node} if t.node else spec.nodes))
         )
         if forced_targets:
             yield (

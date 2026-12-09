@@ -1,10 +1,10 @@
 """AITER fused MoE parity, HIP graph capture/replay, and ``torch.compile`` tests on AMD ROCm.
 
-Runs on any ROCm GPU with ``aiter`` installed by pinning ``moe_backend="aiter"`` (so GPUs
-without a shipped ``moe_backend`` table entry still run instead of failing). Compares both
-AITER and Triton against an fp32 naive per-expert reference, verifies HIP graph replay on
-new inputs and new routing, and covers ``mstar::aiter_fused_moe`` and its fake under
-``torch.compile``.
+Runs on AMD ROCm ``gfx942``/``gfx950`` GPUs with ``aiter`` installed by pinning
+``moe_backend="aiter"`` (so GPUs without a shipped ``moe_backend`` table entry still run
+instead of failing). Compares both AITER and Triton against an fp32 naive per-expert
+reference, verifies HIP graph replay on new inputs and new routing, and covers
+``mstar::aiter_fused_moe`` and its fake under ``torch.compile``.
 
     pytest test/rocm/test_aiter_fused_moe.py
 """
@@ -18,10 +18,15 @@ import torch
 import torch.nn.functional as F
 
 from mstar.platforms import current_platform
+from mstar.utils.fused_moe.aiter import AITER_MOE_ARCHS
 
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and current_platform.is_rocm()),
-    reason="AITER fused MoE runs on AMD ROCm GPUs",
+    not (
+        torch.cuda.is_available()
+        and current_platform.is_rocm()
+        and current_platform.arch() in AITER_MOE_ARCHS
+    ),
+    reason=f"AITER fused MoE runs on AMD ROCm {sorted(AITER_MOE_ARCHS)} GPUs",
 )
 
 DEV = torch.device("cuda")

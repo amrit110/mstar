@@ -23,16 +23,21 @@ from mstar.kernels.registry import Impl, KernelOp, Target, Tolerance, on_reset, 
 MOE_BACKENDS = ("auto", "triton", "aiter")
 MoeBackend = Literal["auto", "triton", "aiter"]
 
-# CK's two-stage MoE GEMMs tile the intermediate dimension by 128.
+# Architectures with CK/asm fused_moe support in AITER.
+AITER_MOE_ARCHS = frozenset({"gfx942", "gfx950"})
+
+# CK's two-stage MoE GEMMs tile the intermediate dimension by 128; 16x16 bf16
+# weight shuffling and MFMA loads require hidden_size divisible by 32.
 _INTER_ALIGN = 128
+_HIDDEN_ALIGN = 32
 _SHUFFLE_LAYOUT = (16, 16)
 _SHUFFLE_ATTRS = ("is_shuffled", "aiter_shuffle_layout", "aiter_shuffle_is_guinterleave")
 
 
-def validate_moe_backend(value: str) -> MoeBackend:
+def validate_moe_backend(value: str, *, name: str = "moe_backend") -> MoeBackend:
     """Validate a ``moe_backend`` setting ('auto' | 'triton' | 'aiter')."""
     if value not in MOE_BACKENDS:
-        raise ValueError(f"moe_backend must be one of {MOE_BACKENDS}, got {value!r}")
+        raise ValueError(f"{name} must be one of {MOE_BACKENDS}, got {value!r}")
     return value  # type: ignore[return-value]
 
 
@@ -55,12 +60,31 @@ def _aiter_unavailable(target: Target) -> str | None:
 
     if not current_platform.is_rocm():
         return "AITER fused MoE requires ROCm"
+    if target.device.type != "cuda":
+        return f"AITER fused MoE requires a GPU tensor, got {target.device.type}"
+    arch = current_platform.arch(target.device)
+    if arch not in AITER_MOE_ARCHS:
+        return (
+            f"AITER fused MoE requires architecture in {sorted(AITER_MOE_ARCHS)}, "
+            f"got {arch!r}"
+        )
     if target.dtype != torch.bfloat16:
         return f"AITER fused MoE requires bfloat16 weights, got {target.dtype}"
-    if target.shape["N"] % (2 * _INTER_ALIGN) != 0:
+    num_experts = target.shape["E"]
+    n_dim = target.shape["N"]
+    k_dim = target.shape["K"]
+    top_k = target.shape["top_k"]
+    if num_experts <= 0 or top_k <= 0 or top_k > num_experts:
+        return f"AITER fused MoE requires 0 < top_k <= E, got top_k={top_k}, E={num_experts}"
+    if n_dim <= 0 or n_dim % (2 * _INTER_ALIGN) != 0:
         return (
-            f"AITER fused MoE requires per-rank intermediate divisible by {_INTER_ALIGN}, "
-            f"got {target.shape['N'] // 2}"
+            f"AITER fused MoE requires positive per-rank intermediate divisible by {_INTER_ALIGN}, "
+            f"got {n_dim // 2}"
+        )
+    if k_dim <= 0 or k_dim % _HIDDEN_ALIGN != 0:
+        return (
+            f"AITER fused MoE requires positive hidden_size divisible by {_HIDDEN_ALIGN}, "
+            f"got {k_dim}"
         )
     if not _have_aiter():
         return "aiter is not importable"
@@ -124,12 +148,44 @@ def _aiter_fused_moe_fake(
 
 
 def shuffle_aiter_weights(w1: nn.Parameter, w2: nn.Parameter) -> None:
-    """Shuffle ``(gate_up_proj, down_proj)`` in place into AITER's 16x16 layout,
-    preserving AITER's shuffle metadata attributes on each Parameter."""
+    """Validate and shuffle ``(gate_up_proj, down_proj)`` into AITER's 16x16 layout,
+    preserving AITER's shuffle metadata attributes on each Parameter.
+
+    Both shuffled tensors are materialized before either Parameter is replaced,
+    so a failure mid-shuffle never leaves ``w1`` and ``w2`` in mixed layouts.
+    """
+    if w1.ndim != 3 or w2.ndim != 3:
+        raise ValueError(
+            f"AITER fused MoE expects 3D expert weights, got w1={tuple(w1.shape)} and w2={tuple(w2.shape)}"
+        )
+    e1, n1, k1 = w1.shape
+    e2, k2, inter2 = w2.shape
+    if e1 != e2 or n1 != 2 * inter2 or k1 != k2:
+        raise ValueError(
+            f"AITER fused MoE expects w1=(E, 2*inter, K) and w2=(E, K, inter), "
+            f"got w1={tuple(w1.shape)} and w2={tuple(w2.shape)}"
+        )
+    if inter2 <= 0 or inter2 % _INTER_ALIGN != 0:
+        raise ValueError(
+            f"AITER fused MoE requires positive per-rank intermediate divisible by {_INTER_ALIGN}, "
+            f"got {inter2}"
+        )
+    if k1 <= 0 or k1 % _HIDDEN_ALIGN != 0:
+        raise ValueError(
+            f"AITER fused MoE requires positive hidden_size divisible by {_HIDDEN_ALIGN}, "
+            f"got {k1}"
+        )
+    if w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
+        raise ValueError(
+            f"AITER fused MoE requires bfloat16 weights, got w1={w1.dtype} and w2={w2.dtype}"
+        )
+
     from aiter.ops.shuffle import shuffle_weight
 
-    for param in (w1, w2):
-        shuffled = shuffle_weight(param.data, layout=_SHUFFLE_LAYOUT)
+    w1_shuf = shuffle_weight(w1.data, layout=_SHUFFLE_LAYOUT)
+    w2_shuf = shuffle_weight(w2.data, layout=_SHUFFLE_LAYOUT)
+
+    for param, shuffled in ((w1, w1_shuf), (w2, w2_shuf)):
         param.data = shuffled
         for attr in _SHUFFLE_ATTRS:
             if hasattr(shuffled, attr):

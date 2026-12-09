@@ -1,3 +1,4 @@
+import inspect
 import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
@@ -23,13 +24,31 @@ from mstar.engine.state.analysis import declaration_digests, digest_mismatch
 from mstar.graph.base import GraphNode
 from mstar.graph.runtime.base import GraphRuntime, inline_column
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.model.base import Model, deployment_setup, node_moe_parallel_configs, serving_resources
+from mstar.model.base import (
+    Model,
+    deployment_setup,
+    node_moe_parallel_configs,
+    nodes_with_expert_lora,
+    serving_resources,
+)
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.platforms.compile import start_compile_pool
 from mstar.utils.device import DeviceCapability
 from mstar.utils.streams import reset_device_scheduling
 
 logger = logging.getLogger(__name__)
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    """True when ``fn`` accepts ``name`` as a keyword argument."""
+    return any(
+        (
+            p.name == name
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in inspect.signature(fn).parameters.values()
+    )
 
 
 def _prefill_token_buckets(model_config: dict) -> Mapping:
@@ -482,17 +501,24 @@ class EngineManager:
         submodules: dict[str, torch.nn.Module] = {}
         # Checked by the conductor's get_sharding_config before spawn.
         moe_parallel = node_moe_parallel_configs(model_config["node_groups"])
+        expert_lora_nodes = nodes_with_expert_lora(specs)
+        accepts_expert_lora = bool(expert_lora_nodes) and _accepts_kwarg(
+            model.get_submodule, "has_expert_lora",
+        )
         cast: dict[tuple[int, ...], tuple[str, str, torch.dtype]] = {}
         for name in sorted(node_names):
             precision = policies[name]
-            # CFG parallelism is opt-in per node (``cfg_group``), and ``moe_parallel`` only for a
-            # node group's ``ep_config``, so every other node keeps its existing get_submodule call
+            # CFG parallelism is opt-in per node (``cfg_group``), ``moe_parallel`` only for a
+            # node group's ``ep_config``, and ``has_expert_lora`` only for a node whose active
+            # LoRA spec targets routed experts, so every other node keeps its existing call
             extra = {}
             joint = parallel_groups.get_joint_group_for_node(name)
             if joint.cfg_group.world_size > 1:
                 extra["cfg_group"] = joint.cfg_group
             if name in moe_parallel:
                 extra["moe_parallel"] = moe_parallel[name]
+            if accepts_expert_lora and name in expert_lora_nodes:
+                extra["has_expert_lora"] = True
             submodule = model.get_submodule(name, device, tp_group=joint.tp_group, precision=precision, **extra)
             if submodule is None:
                 continue

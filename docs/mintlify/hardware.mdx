@@ -41,7 +41,7 @@ On Blackwell `sm_100` or `sm_103`, if Triton's bundled ptxas predates 13.1.115, 
 
 ## AMD Instinct {#amd}
 
-AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, for routed MoE experts where the GPU's `moe_backend` kernel table selects it (overridable via `moe_backend: triton` for deterministic Triton execution), and AMD's FlashInfer fork for windowed attention and some page sizes.
+AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, supports opt-in AITER fused MoE on `gfx942`/`gfx950` via `moe_backend: aiter` or an `MSTAR_KERNEL_TABLES` `moe_backend` table (`auto` defaults to deterministic Triton until evaluated), and uses AMD's FlashInfer fork for windowed attention and some page sizes.
 
 NVIDIA MPS doesn't exist on AMD, so a config that sets `mps: true`, such as the default `minicpm_o` config, stops at startup there. Remove `mps: true` or give each worker its own GPU.
 

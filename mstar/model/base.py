@@ -580,6 +580,20 @@ def node_moe_parallel_configs(node_groups: list[dict]) -> dict[str, "MoeParallel
     return {node: cfg for node, cfg in configs.items() if cfg != MoeParallelConfig()}
 
 
+def nodes_with_expert_lora(specs: Sequence[NodeResourceSpec]) -> frozenset[str]:
+    """Nodes whose active LoRA spec targets routed MoE experts (``target.experts > 1``)."""
+    from mstar.engine.resources.lora.config import LoraSpec
+
+    nodes: set[str] = set()
+    for spec in specs:
+        if not isinstance(spec, LoraSpec):
+            continue
+        for target in spec.targets.values():
+            if target.experts > 1:
+                nodes.update({target.node} if target.node else spec.nodes)
+    return frozenset(nodes)
+
+
 def streamed_inputs(model: "Model", graph_walk: str, graph: GraphSection) -> set[tuple[str, str]]:
     """The ``(name, node)`` inputs of ``graph_walk`` that a stream feeds: an
     edge of a connection into the walk's partition (the client's included),
@@ -1296,6 +1310,7 @@ class Model(ABC):
         self, node_name: str, device="cpu", tp_group=None,
         precision: NodePrecision = NodePrecision(None),
         moe_parallel: "MoeParallelConfig | None" = None, cfg_group=None,
+        has_expert_lora: bool = False,
     ) -> torch.nn.Module | None:
         """Return the nn.Module for this node, or None for dummy mode.
 
@@ -1314,6 +1329,11 @@ class Model(ABC):
         ``moe_parallel`` is the node group's ``ep_config``: TP or EP for the
         node's routed experts. Passed only for a node in ``ep_enabled_nodes``
         whose group sets one; build MoE layers with ``instantiate_moe_block``.
+
+        ``has_expert_lora`` is True when the deployment's active LoRA spec targets
+        routed MoE experts on this node; passed only then, and only to models whose
+        ``get_submodule`` accepts it, so post-load weight finalizers know before
+        mutating expert layouts.
 
         ``precision`` is the node's policy as the deployment resolved it
         (``get_node_precision`` with ``nodes.<name>.precision`` over it).

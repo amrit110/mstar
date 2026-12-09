@@ -55,7 +55,7 @@ flag on the block.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -66,16 +66,7 @@ from mstar.distributed.utils import divide
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraBound, LoraCapable
 from mstar.utils.fp8_block import FP8_DTYPE
-
-MOE_BACKENDS = ("auto", "triton", "aiter")
-MoeBackend = Literal["auto", "triton", "aiter"]
-
-
-def validate_moe_backend(value: str) -> MoeBackend:
-    """Validate a ``moe_backend`` setting ('auto' | 'triton' | 'aiter')."""
-    if value not in MOE_BACKENDS:
-        raise ValueError(f"moe_backend must be one of {MOE_BACKENDS}, got {value!r}")
-    return value  # type: ignore[return-value]
+from mstar.utils.fused_moe.aiter import MoeBackend, validate_moe_backend
 
 if TYPE_CHECKING:
     from mstar.engine.resources.lora.pool import ExpertRows, LoraLayerDelta
@@ -486,14 +477,20 @@ class FusedExperts(nn.Module, LoraCapable):
         expert_parallel: bool = False,
         num_experts_per_tok: int | None = None,
         skips_rows: bool = False,
+        has_expert_lora: bool = False,
         moe_backend: MoeBackend = "auto",
     ) -> None:
         super().__init__()
         self.moe_backend = validate_moe_backend(moe_backend)
         self._skips_rows = bool(expert_parallel or skips_rows)
+        self._has_expert_lora = bool(has_expert_lora)
         if self.moe_backend == "aiter" and self._skips_rows:
             raise ValueError(
                 "moe_backend='aiter' does not support expert_parallel or mask_padding (skips_rows)"
+            )
+        if self.moe_backend == "aiter" and self._has_expert_lora:
+            raise ValueError(
+                "moe_backend='aiter' does not support expert LoRA deltas"
             )
         group = comm_group or CommGroup.trivial()
         self.num_experts = num_experts
@@ -574,26 +571,22 @@ class FusedExperts(nn.Module, LoraCapable):
         AITER is selected, shuffles ``gate_up_proj`` and ``down_proj`` in place into
         AITER's 16x16 layout so :meth:`_dispatch` runs ``mstar::aiter_fused_moe``.
         """
-        del device  # use the loaded parameters' actual device
         if self._aiter_moe or self.moe_backend == "triton":
             return
         w1, w2 = self.gate_up_proj, self.down_proj
-        if not w1.is_cuda:
-            if self.moe_backend == "aiter":
-                raise ValueError(f"AITER fused MoE requires a GPU tensor, got {w1.device.type}")
-            return
-        from mstar.platforms import current_platform
+        target_device = torch.device(device) if device is not None else w1.device
+        has_expert_lora = self._has_expert_lora or bool(getattr(self, "lora_params", None))
+        if self.moe_backend == "auto":
+            if target_device.type != "cuda" or has_expert_lora or w1.dtype != w2.dtype:
+                return
+            from mstar.platforms import current_platform
 
-        if not current_platform.is_rocm():
-            if self.moe_backend == "aiter":
-                raise ValueError("AITER fused MoE requires ROCm")
-            return
-        if w1.dtype != w2.dtype:
-            if self.moe_backend == "aiter":
-                raise ValueError(
-                    f"AITER fused MoE requires matching bfloat16 weights, got {w1.dtype} and {w2.dtype}"
-                )
-            return
+            if not current_platform.is_rocm():
+                return
+        elif w1.dtype != w2.dtype:
+            raise ValueError(
+                f"AITER fused MoE requires matching bfloat16 weights, got {w1.dtype} and {w2.dtype}"
+            )
         from mstar.utils.fused_moe.aiter import resolve_moe_backend, shuffle_aiter_weights
 
         chosen = resolve_moe_backend(
@@ -604,9 +597,9 @@ class FusedExperts(nn.Module, LoraCapable):
             hidden_size=self.hidden_size,
             top_k=self.num_experts_per_tok,
             dtype=w1.dtype,
-            device=w1.device,
+            device=target_device,
             skips_rows=self._skips_rows,
-            has_expert_lora=bool(getattr(self, "lora_params", None)),
+            has_expert_lora=has_expert_lora,
         )
         if chosen == "aiter":
             shuffle_aiter_weights(w1, w2)
@@ -860,6 +853,7 @@ class ParallelSparseMoeBlock(nn.Module):
         expert_parallel: bool = False,
         track_expert_load: bool = False,
         skips_rows: bool = False,
+        has_expert_lora: bool = False,
         moe_backend: MoeBackend = "auto",
     ) -> None:
         super().__init__()
@@ -882,7 +876,7 @@ class ParallelSparseMoeBlock(nn.Module):
             num_experts=num_experts, hidden_size=hidden_size, intermediate_size=moe_intermediate_size,
             comm_group=self.comm_group, expert_parallel=expert_parallel,
             num_experts_per_tok=num_experts_per_tok, skips_rows=skips_rows,
-            moe_backend=moe_backend,
+            has_expert_lora=has_expert_lora, moe_backend=moe_backend,
         )
         self.shared_expert = shared_expert
         if shared_expert is not None:

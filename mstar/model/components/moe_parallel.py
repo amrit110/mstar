@@ -12,7 +12,8 @@ import torch
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
-from mstar.model.components.moe import MOE_BACKENDS, MoeBackend, ParallelSparseMoeBlock
+from mstar.model.components.moe import ParallelSparseMoeBlock
+from mstar.utils.fused_moe.aiter import MoeBackend, validate_moe_backend
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +46,7 @@ class MoeParallelConfig:
             raise ValueError("ep_config.log_expert_load_every must be >= 0")
         if self.parallel != "ep" and self.log_expert_load_every:
             raise ValueError("ep_config.log_expert_load_every needs parallel: ep")
-        if self.moe_backend not in MOE_BACKENDS:
-            raise ValueError(
-                f"ep_config.moe_backend must be one of {MOE_BACKENDS}, got {self.moe_backend!r}"
-            )
+        validate_moe_backend(self.moe_backend, name="ep_config.moe_backend")
         if self.moe_backend == "aiter" and (self.parallel == "ep" or self.mask_padding):
             raise ValueError(
                 "ep_config.moe_backend='aiter' does not support parallel='ep' or mask_padding=True; "
@@ -79,6 +77,7 @@ def instantiate_moe_block(
     comm_group: CommGroup | None = None,
     moe_parallel: MoeParallelConfig | None = None,
     moe_backend: MoeBackend | None = None,
+    has_expert_lora: bool = False,
 ) -> ParallelSparseMoeBlock:
     """The routed-expert block ``moe_parallel`` asks for; TP when None.
 
@@ -101,6 +100,7 @@ def instantiate_moe_block(
         comm_group=group,
         expert_parallel=ep,
         skips_rows=ep or moe_parallel.mask_padding,
+        has_expert_lora=has_expert_lora,
         moe_backend=backend,
         # Counts are identical on every rank, so only rank 0 keeps them.
         track_expert_load=(

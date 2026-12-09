@@ -36,7 +36,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 | `ep_group` | `tp` | The ranks EP spans. `tp`, the group's TP ranks, is the only value. |
 | `log_expert_load_every` | `0` | Log per-rank expert load every N steps. Needs `parallel: ep`. |
 | `mask_padding` | `false` | Skip graph-capture padding rows in the routed experts. |
-| `moe_backend` | `auto` | Routed-expert kernel backend (`auto`, `triton`, or `aiter`). `auto` consults the GPU's `moe_backend` kernel table; `triton` forces deterministic Triton experts; `aiter` requires AMD ROCm AITER and cannot combine with `parallel: ep`, `mask_padding: true`, or expert LoRA. |
+| `moe_backend` | `auto` | Routed-expert kernel backend (`auto`, `triton`, or `aiter`). `auto` consults the GPU's `moe_backend` kernel table (defaulting to deterministic Triton when no entry is present, and staying on Triton for EP, `mask_padding`, or expert LoRA); `triton` forces deterministic Triton experts; `aiter` opts into AMD ROCm AITER (`gfx942`/`gfx950`) and cannot combine with `parallel: ep`, `mask_padding: true`, or expert LoRA. |
 
 ## Devices {#devices}
 

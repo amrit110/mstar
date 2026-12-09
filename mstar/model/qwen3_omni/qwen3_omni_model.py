@@ -286,7 +286,7 @@ class Qwen3OmniModel(Model):
             self.config.thinker_capture_batch_sizes = sorted(capture_ladder(
                 "thinker_capture_batch_sizes", kwargs["thinker_capture_batch_sizes"]))
         if "moe_backend" in kwargs:
-            from mstar.model.components.moe import validate_moe_backend
+            from mstar.utils.fused_moe.aiter import validate_moe_backend
 
             self.config.thinker_text.moe_backend = validate_moe_backend(kwargs["moe_backend"])
 
@@ -1283,11 +1283,13 @@ class Qwen3OmniModel(Model):
         self, node_name: str, device: str = "cpu", tp_group=None,
         precision: NodePrecision = NodePrecision(None),
         moe_parallel: MoeParallelConfig | None = None,
+        has_expert_lora: bool = False,
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(
             node_name, device, precision, tp_group=tp_group, moe_parallel=moe_parallel,
+            has_expert_lora=has_expert_lora,
         )
         logger.info("Successfully loaded Qwen3-Omni submodule for %s", node_name)
         self._submodule_cache[node_name] = submodule
@@ -1315,9 +1317,13 @@ class Qwen3OmniModel(Model):
     def _create_submodule(
         self, node_name: str, device: str, precision: NodePrecision, tp_group=None,
         moe_parallel: MoeParallelConfig | None = None,
+        has_expert_lora: bool = False,
     ) -> NodeSubmodule | None:
         if node_name == "Thinker":
-            return self._create_thinker_submodule(device, precision, tp_group=tp_group, moe_parallel=moe_parallel)
+            return self._create_thinker_submodule(
+                device, precision, tp_group=tp_group, moe_parallel=moe_parallel,
+                has_expert_lora=has_expert_lora,
+            )
         elif node_name == "Talker":
             return self._create_talker_submodule(device, precision, tp_group=tp_group)
         elif node_name == "Code2Wav":
@@ -1331,6 +1337,7 @@ class Qwen3OmniModel(Model):
     def _create_thinker_submodule(
         self, device: str, precision: NodePrecision, tp_group=None,
         moe_parallel: MoeParallelConfig | None = None,
+        has_expert_lora: bool = False,
     ) -> NodeSubmodule:
         from mstar.model.loader.iterators import iter_safetensors_shards
         from mstar.model.qwen3_omni.components.thinker import Qwen3OmniThinkerModel
@@ -1338,6 +1345,7 @@ class Qwen3OmniModel(Model):
         with torch.device("meta"):
             thinker_model = Qwen3OmniThinkerModel(
                 self.config, comm_group=tp_group, moe_parallel=moe_parallel,
+                has_expert_lora=has_expert_lora,
             )
         thinker_model = materialize(thinker_model, precision, device, at="model")
 

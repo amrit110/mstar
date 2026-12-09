@@ -102,6 +102,7 @@ class Qwen3OmniThinkerLayer(nn.Module):
         self, config: Qwen3OmniModelConfig, layer_idx: int,
         comm_group: CommGroup | None = None,
         moe_parallel: MoeParallelConfig | None = None,
+        has_expert_lora: bool = False,
     ):
         super().__init__()
         tc = config.thinker_text
@@ -149,6 +150,7 @@ class Qwen3OmniThinkerLayer(nn.Module):
                 comm_group=comm_group,
                 moe_parallel=moe_parallel,
                 moe_backend=tc.moe_backend,
+                has_expert_lora=has_expert_lora,
                 router=TopKRouter(
                     tc.hidden_size, tc.num_experts, tc.num_experts_per_tok,
                     norm_topk_prob=tc.norm_topk_prob, fused_softmax_topk=True,
@@ -202,12 +204,16 @@ class Qwen3OmniThinkerTextModel(nn.Module):
     def __init__(
         self, config: Qwen3OmniModelConfig, comm_group: CommGroup | None = None,
         moe_parallel: MoeParallelConfig | None = None,
+        has_expert_lora: bool = False,
     ):
         super().__init__()
         tc = config.thinker_text
         self.embed_tokens = nn.Embedding(tc.vocab_size, tc.hidden_size)
         self.layers = nn.ModuleList([
-            Qwen3OmniThinkerLayer(config, layer_idx=i, comm_group=comm_group, moe_parallel=moe_parallel)
+            Qwen3OmniThinkerLayer(
+                config, layer_idx=i, comm_group=comm_group, moe_parallel=moe_parallel,
+                has_expert_lora=has_expert_lora,
+            )
             for i in range(tc.num_hidden_layers)
         ])
         self.norm = RMSNorm(tc.hidden_size, eps=tc.rms_norm_eps)
@@ -232,6 +238,7 @@ class Qwen3OmniThinkerModel(MoeParallelMixin, nn.Module):
     def __init__(
         self, config: Qwen3OmniModelConfig, comm_group: CommGroup | None = None,
         moe_parallel: MoeParallelConfig | None = None,
+        has_expert_lora: bool = False,
     ):
         super().__init__()
         tc = config.thinker_text
@@ -241,7 +248,9 @@ class Qwen3OmniThinkerModel(MoeParallelMixin, nn.Module):
         self.num_experts = tc.num_experts
         self.accept_hidden_layer = config.accept_hidden_layer
 
-        self.model = Qwen3OmniThinkerTextModel(config, comm_group=comm_group, moe_parallel=moe_parallel)
+        self.model = Qwen3OmniThinkerTextModel(
+            config, comm_group=comm_group, moe_parallel=moe_parallel, has_expert_lora=has_expert_lora,
+        )
 
         self.lm_head = nn.Linear(tc.hidden_size, tc.vocab_size, bias=False)
 
